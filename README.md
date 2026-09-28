@@ -14,6 +14,10 @@ no vibes, only benchmarks.
 | 04 | [Chunked prefill: killing the ITL freeze (Qwen3-4B-AWQ, T4)](04-chunked-prefill/) | 31× reduction in freeze (2.7s to 86ms), 4× drop in P99 ITL |
 | 06 | [KV cache behavior, capacity & preemption (Qwen3-4B-AWQ, T4)](06-kv-cache-behavior/) | 34.6k token ceiling verified, 98% APC masking, graceful degradation vs OOM |
 
+Lab 05 (SGLang and RadixAttention vs vLLM prefix caching) is next.
+
+Each lab is also written up as a short post on [LinkedIn](https://www.linkedin.com/in/manit-kumar-ai/).
+
 ## Method
 
 Each lab follows the same contract:

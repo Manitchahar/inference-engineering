@@ -38,11 +38,13 @@ Phase 3 (24 × 2048 = 49,152 tokens) deliberately **exceeds** this capacity.
 |---|---|---|---|
 | **1. Low Pressure** | 8 × 256 tokens | 2,048 tokens (~5%) | Comfortable, smooth decode |
 | **2. Knee Saturation** | 16 × 1024 tokens | 16,384 tokens (~47%) | High throughput, latency climbing |
-| **3. Exhaustion** | 24 × 2048 tokens | 49,152 tokens (~136%) | **Preemption** — scheduler evicts to CPU |
+| **3. Exhaustion** | 24 × 2048 tokens | 49,152 tokens (~136%) | **Preemption**: scheduler frees a victim's KV blocks and requeues it |
 
 ## Measured Results (Colab T4, Qwen3-4B-AWQ)
 
 Server allocated: **34,656 tokens** (4.76 GiB available KV cache memory).
+
+**Why 34.6k and not the ~45k predicted:** the 6.5 GB estimate only subtracted weights and CUDA context. vLLM also reserves peak activation memory from its profiling run and, by default since v0.21, CUDA graph memory. The engine log says it directly: `--gpu-memory-utilization=0.6` behaved like `0.5692`. What was left, 4.76 GiB ÷ 144 KB/token, is exactly the 34,656 tokens it reported.
 
 | Phase | Concurrency | Context | Total Output | Mean Latency | P99 Latency | GPU KV Usage | APC Hit Rate |
 |---|---|---|---|---|---|---|---|
@@ -56,7 +58,7 @@ Server allocated: **34,656 tokens** (4.76 GiB available KV cache memory).
 
 ## Interview soundbite
 
-> "KV cache memory scales as O(context × concurrency). For Qwen3-4B at FP16, each token costs 144 KB. A T4 with 11 GB of KV budget can serve 140 users at 512-token context but only 17 at 4K. When the cache fills, vLLM's scheduler preempts — evicts sequences' KV blocks to CPU RAM and recomputes them later. The server degrades gracefully instead of crashing. This is the same mechanism as OS page swapping."
+> "KV cache memory scales as O(context × concurrency). For Qwen3-4B at FP16, each token costs 144 KB. A T4 with 11 GB of KV budget can serve 140 users at 512-token context but only 17 at 4K. When the cache fills, vLLM's scheduler preempts: it frees the newest requests' KV blocks and puts them back in the queue, then recomputes their prefill when blocks free up (V1 uses recompute, not CPU swap). Latency spikes, but the server degrades gracefully instead of crashing."
 
 ## Reproduce ($0)
 
