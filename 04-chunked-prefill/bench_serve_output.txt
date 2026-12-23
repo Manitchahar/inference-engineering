@@ -1,0 +1,58 @@
+Results printed by `vllm bench serve`, copied from chunked_prefill_qwen3_t4.ipynb at commit
+4e48c6e2d540f94b1e4ae15ca3f7e494555cb54e, cells 3 and 7. Run on 2026-09-12, one Colab T4.
+
+vllm bench serve --model Qwen/Qwen3-4B-AWQ --dataset-name random --random-input-len 1024 --random-output-len 64 --num-prompts 32 --request-rate 2
+
+Server: vllm serve Qwen/Qwen3-4B-AWQ --dtype float16 --no-enable-chunked-prefill --port 8000
+============ Serving Benchmark Result ============
+Successful requests:                     32
+Failed requests:                         0
+Request rate configured (RPS):           2.00
+Benchmark duration (s):                  37.22
+Total input tokens:                      32768
+Total generated tokens:                  2048
+Request throughput (req/s):              0.86
+Output token throughput (tok/s):         55.03
+Peak output token throughput (tok/s):    256.00
+Peak concurrent requests:                32.00
+Total token throughput (tok/s):          935.51
+---------------Time to First Token----------------
+Mean TTFT (ms):                          10744.98
+Median TTFT (ms):                        12121.40
+P99 TTFT (ms):                           15910.54
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          286.68
+Median TPOT (ms):                        277.35
+P99 TPOT (ms):                           553.78
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           286.68
+Median ITL (ms):                         132.88
+P99 ITL (ms):                            6123.35
+==================================================
+
+Server: vllm serve Qwen/Qwen3-4B-AWQ --dtype float16 --port 8000
+============ Serving Benchmark Result ============
+Successful requests:                     32
+Failed requests:                         0
+Request rate configured (RPS):           2.00
+Benchmark duration (s):                  34.51
+Total input tokens:                      32768
+Total generated tokens:                  2048
+Request throughput (req/s):              0.93
+Output token throughput (tok/s):         59.35
+Peak output token throughput (tok/s):    256.00
+Peak concurrent requests:                32.00
+Total token throughput (tok/s):          1008.91
+---------------Time to First Token----------------
+Mean TTFT (ms):                          7499.34
+Median TTFT (ms):                        8154.84
+P99 TTFT (ms):                           11417.24
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          290.10
+Median TPOT (ms):                        282.54
+P99 TPOT (ms):                           499.07
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           290.10
+Median ITL (ms):                         133.33
+P99 ITL (ms):                            1511.43
+==================================================

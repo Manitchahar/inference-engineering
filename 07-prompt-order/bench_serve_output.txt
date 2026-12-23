@@ -1,0 +1,83 @@
+Results printed by `vllm bench serve` and by the cache counters from /metrics.
+Copied from prompt_order_qwen2.5-7b_l4.ipynb, the third and fourth cells. Run on 2026-12-18, one Colab L4.
+
+Timestamp after the rules
+vllm bench serve \
+  --backend vllm \
+  --model Qwen/Qwen2.5-7B-Instruct \
+  --endpoint /v1/completions \
+  --dataset-name custom \
+  --dataset-path good_prefix.jsonl \
+  --skip-chat-template \
+  --custom-output-len 64 \
+  --num-prompts 60 \
+  --max-concurrency 8
+
+============ Serving Benchmark Result ============
+Successful requests:                     60
+Failed requests:                         0
+Maximum request concurrency:             8
+Benchmark duration (s):                  19.89
+Total input tokens:                      152990
+Total generated tokens:                  3840
+Request throughput (req/s):              3.02
+Output token throughput (tok/s):         193.01
+Peak output token throughput (tok/s):    224.00
+Peak concurrent requests:                16.00
+Total token throughput (tok/s):          7882.89
+---------------Time to First Token----------------
+Mean TTFT (ms):                          205.62
+Median TTFT (ms):                        162.39
+P99 TTFT (ms):                           573.12
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          36.32
+Median TPOT (ms):                        36.29
+P99 TPOT (ms):                           37.18
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           36.32
+Median ITL (ms):                         36.22
+P99 ITL (ms):                            38.45
+==================================================
+
+📊 RUN 1 (SMART) Prefix Cache Hit Rate: 96.3%  (147,264 / 152,990 prompt tokens reused)
+
+
+Timestamp before the rules
+vllm bench serve \
+  --backend vllm \
+  --model Qwen/Qwen2.5-7B-Instruct \
+  --endpoint /v1/completions \
+  --dataset-name custom \
+  --dataset-path sabotaged_prefix.jsonl \
+  --skip-chat-template \
+  --custom-output-len 64 \
+  --num-prompts 60 \
+  --max-concurrency 8
+
+============ Serving Benchmark Result ============
+Successful requests:                     60
+Failed requests:                         0
+Maximum request concurrency:             8
+Benchmark duration (s):                  50.64
+Total input tokens:                      152990
+Total generated tokens:                  3840
+Request throughput (req/s):              1.18
+Output token throughput (tok/s):         75.82
+Peak output token throughput (tok/s):    208.00
+Peak concurrent requests:                12.00
+Total token throughput (tok/s):          3096.70
+---------------Time to First Token----------------
+Mean TTFT (ms):                          1701.54
+Median TTFT (ms):                        1743.60
+P99 TTFT (ms):                           3897.30
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          77.32
+Median TPOT (ms):                        77.60
+P99 TPOT (ms):                           90.92
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           77.32
+Median ITL (ms):                         39.55
+P99 ITL (ms):                            445.81
+==================================================
+
+💥 RUN 2 (SABOTAGED) Prefix Cache Hit Rate: 0.0%  (0 / 152,990 prompt tokens reused)

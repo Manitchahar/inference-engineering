@@ -1,28 +1,27 @@
 # Inference Engineering
 
 Hands-on labs in LLM inference: serving, caching, quantization, throughput.
-Every lab runs on free-tier GPUs, ships a notebook, and reports measured numbers —
-no vibes, only benchmarks.
+Every lab runs on one GPU, a T4 or an L4 on Colab or Kaggle, and links its notebook and raw output.
+Results are one run per setting.
 
 ## Labs
 
 | # | Lab | Result |
 |---|---|---|
-| 01 | [Prefix caching on vLLM (Qwen3-4B, T4)](01-prefix-cache-t4/) | 7.54× prefill speedup from KV-block reuse |
-| 02 | [Quantization: AWQ-4bit vs fp16 (Qwen3-4B, T4)](02-quantization-awq/) | 3× smaller, 2.25× KV room, 0× faster |
-| 03 | [Throughput sweep: ceiling, knee, cliff (Qwen3-4B-AWQ, T4)](03-throughput-sweep/) | ~3 req/s sellable @ 128 ms TTFT; 510 tok/s only @ 3.6 s p99 |
-| 04 | [Chunked prefill: killing the ITL freeze (Qwen3-4B-AWQ, T4)](04-chunked-prefill/) | 31× reduction in freeze (2.7s to 86ms), 4× drop in P99 ITL |
-| 06 | [KV cache behavior, capacity & preemption (Qwen3-4B-AWQ, T4)](06-kv-cache-behavior/) | 34.6k token ceiling verified, 98% APC masking, graceful degradation vs OOM |
+| 01 | [Prefix caching on vLLM (Qwen3-4B, T4)](01-prefix-cache-t4/) | Eight prompts with a shared ~600-token prefix: 1.56 s cold, 0.21 s warm |
+| 02 | [Quantization: AWQ-4bit vs fp16 (Qwen3-4B, T4)](02-quantization-awq/) | Weights 7.56 to 2.5 GiB, 2.25× KV room, no speedup in eager mode |
+| 03 | [Throughput sweep: steady load and a burst (Qwen3-4B-AWQ, T4)](03-throughput-sweep/) | Mean TTFT about 128 ms at 3.25 req/s, the highest steady rate tested; a burst of 64 ran at 513 tok/s with 3.6 s P99 TTFT |
+| 04 | [Chunked prefill on an overloaded server (Qwen3-4B-AWQ, T4)](04-chunked-prefill/) | P99 ITL was 6.1 s off and 1.5 s on. The flag also changed the token budget per step. |
+| 06 | [KV cache sizing (Qwen3-4B-AWQ, T4)](06-kv-cache-behavior/) | Predicted ~45,000 tokens of KV cache, got 34,656; identical prompts hit the prefix cache, so preemption never triggered |
+| 07 | [Prompt order and the prefix cache (Qwen2.5-7B, L4)](07-prompt-order/) | Moving the timestamp and ticket ID below 50 shared rules raised the cache hit rate from 0 to 96.3%, and throughput from 1.18 to 3.02 req/s with concurrency capped at 8 |
+| 08 | [Load sweep on an L4 (Qwen2.5-7B)](08-l4-load-sweep/) | 29 tok/s for one request at a time, 668 tok/s at 5.69 req/s; the token gap grew from 34 to 56 ms |
 
-Lab 05 (SGLang and RadixAttention vs vLLM prefix caching) is next.
-
-Each lab is also written up as a short post on [LinkedIn](https://www.linkedin.com/in/manit-kumar-ai/).
+There is no Lab 05 yet.
 
 ## Method
 
-Each lab follows the same contract:
+The notebooks record the original runs. Check each lab’s limits before comparing results.
 
-1. Serve a real model on a real (free) GPU
-2. Benchmark with confounds removed (warmup, fixed seeds, isolated variables)
-3. Report cold vs warm / before vs after with identical outputs
-4. State exactly how to reproduce for $0
+- Labs 03, 04, 07 and 08 include results from the vLLM CLI or GuideLLM.
+- Labs 01, 02 and 06 include earlier client-side timings. Use these as observations about those experiments.
+- Lab 04 documents a withdrawn claim and links the saved output behind the corrected table.
