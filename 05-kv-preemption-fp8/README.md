@@ -4,7 +4,9 @@ What happens when 32 active requests outgrow the KV cache mid-generation, and do
 
 I pinned KV cache memory to **1.5 GiB** (`--kv-cache-memory-bytes 1610612736`), turned off prefix caching (`--no-enable-prefix-caching`), and ran the exact same 48-prompt benchmark (`512` input tokens, `1,024` output tokens, `--ignore-eos`, concurrency `32`) twice: once with default **BF16 KV (`auto`)** and once with **FP8 KV (`--kv-cache-dtype fp8`)**.
 
-![KV-cache preemption storm vs FP8 KV cache on NVIDIA L4](kv_preemption_fp8_chart.png)
+![Time to finish each of 48 requests. With BF16 KV cache, 14 took 52 to 78 seconds. With FP8 KV cache, none took more than 47 seconds.](kv_preemption_fp8_chart.png)
+
+Each column is one request, sorted by time to finish (`latencies` in the raw JSON). With BF16 KV, 34 requests took 45–47 s and 14 took 52–78 s. With FP8 KV, all 48 took 39–47 s.
 
 ## Result
 
@@ -15,6 +17,7 @@ I pinned KV cache memory to **1.5 GiB** (`--kv-cache-memory-bytes 1610612736`), 
 | Attention backend | `FLASH_ATTN` (FA2) | `TRITON_ATTN` |
 | KV cache capacity (1.5 GiB) | 28,032 tokens (`13.69×`) | 56,128 tokens (`27.41×`) |
 | Preemptions (`vllm:num_preemptions_total`) | **15** | **0** |
+| Requests slower than 50 s | **14 of 48** | **0 of 48** |
 | Peak KV cache usage (10s log ticks) | **99.8%** | **76.7%** |
 | Peak waiting requests (10s log ticks) | 15 | 0 |
 | Benchmark duration | 92.99 s | 84.12 s |
@@ -29,9 +32,10 @@ Raw outputs: [A1_bench.json](A1_bench.json), [B1_bench.json](B1_bench.json), [vl
 ## Why
 
 1. **Why A1 had to preempt:** At admission, `32 × 512 = 16,384` tokens fit inside the `28,032`-token BF16 KV cache (73.2% full at `t=10s`). As those 32 requests decoded toward `1,536` tokens each, peak demand reached `49,152` tokens — overflowing 1.5 GiB. In vLLM V1 (`0.35.0`), preemption is **recompute-only**: vLLM evicts the newest running requests, frees their KV blocks, prepends them to the front of the `waiting` queue, and recomputes their earlier tokens once older requests finish. During the storm (`22:00:44`–`22:01:14`), running requests dropped from `32 → 15` and generation throughput fell from `767.2 → 338.8 tok/s`.
-2. **Why Mean ITL (48.6 ms) was higher than P99 ITL (42.8 ms) on A1:** Out of `49,152` generated tokens, only `15` tokens (`0.03%`) hit a long preemption freeze. Because `0.03% < 1%`, **P99 ITL excluded all 15 freezes** and looked normal (`42.8 ms`), while Mean ITL (`48.6 ms`), P99 TPOT (`72.7 ms`), P99 E2EL (`77.3 s`), and `vllm:num_preemptions_total` (`15`) exposed the stalls.
-3. **Why B1 stopped every preemption:** `--kv-cache-dtype fp8` cuts each cached KV value from 2 bytes to 1 byte, doubling capacity in the same 1.5 GiB budget (`28,032 → 56,128` tokens). All 32 requests stayed in memory (`76.7%` peak KV, `0` waiting, `0` preemptions), cutting P99 E2EL from `77.3 s` to `46.7 s`.
-4. **Why B1 P99 TTFT was higher (3,907 vs 3,413 ms):** `vllm_B1.log` recorded a one-time Triton JIT compile warning during inference (`kernel_unified_attention`) at `23:44:19`, adding latency to the opening wave.
+2. **Why Mean ITL (48.6 ms) was higher than P99 ITL (42.8 ms) on A1:** vLLM counted 15 preemptions among `49,152` output tokens. If each one causes one long gap, that is about `0.03%` of the gaps, far below the 1% that P99 leaves out. So P99 ITL looked normal (`42.8 ms`), while Mean ITL (`48.6 ms`), P99 TPOT (`72.7 ms`), P99 E2EL (`77.3 s`) and `vllm:num_preemptions_total` (`15`) showed the problem. I did not save the individual token gaps, so this explanation is inferred from the summary numbers.
+3. **Why 15 preemptions but only 14 slow requests:** The log shows 14 preemptions while the first 32 requests were running, and 14 of those 32 were slow. The 15th came during the second wave, where no request took longer than 47.0 s, so it cost little time. The log does not name the preempted requests, so the one-to-one match is inferred.
+4. **Why B1 stopped every preemption:** `--kv-cache-dtype fp8` cuts each cached KV value from 2 bytes to 1 byte, doubling capacity in the same 1.5 GiB budget (`28,032 → 56,128` tokens). All 32 requests stayed in memory (`76.7%` peak KV, `0` waiting, `0` preemptions), cutting P99 E2EL from `77.3 s` to `46.7 s`.
+5. **Why B1 P99 TTFT was higher (3,907 vs 3,413 ms):** `vllm_B1.log` recorded a one-time Triton JIT compile warning during inference (`kernel_unified_attention`) at `23:44:19`, adding latency to the opening wave.
 
 ## Limits
 
@@ -54,4 +58,4 @@ Raw outputs: [A1_bench.json](A1_bench.json), [B1_bench.json](B1_bench.json), [vl
 - `B1_bench.json`: raw `vllm bench serve` JSON output for Run B1 (FP8 KV)
 - `vllm_A1.log`: full vLLM server log for A1 (KV capacity, 10s usage ticks, preemption storm)
 - `vllm_B1.log`: full vLLM server log for B1 (FP8 warning, `TRITON_ATTN`, 56,128-token KV capacity, 0 preemptions)
-- `kv_preemption_fp8_chart.png`: summary chart built from the raw JSONs and 10s server log ticks
+- `kv_preemption_fp8_chart.png`: time to finish each request, drawn from `latencies` in the two raw JSONs
