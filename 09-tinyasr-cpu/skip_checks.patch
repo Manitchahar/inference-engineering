@@ -1,0 +1,30 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 1928d30..b94edba 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -241,6 +241,25 @@ impl Models {
+         &self.asr.langs[k].code
+     }
+ 
++    /// Direct full-context decode bypassing VAD + EOU head (experimental fast path).
++    #[cfg(feature = "std")]
++    pub fn transcribe_direct(&self, pcm: &[f32], lang: &str, beam: usize) -> Result<String, String> {
++        let lang_id = self.one_lang(lang)?;
++        let beam = beam.max(1);
++        let ws = self.with_threads(|| {
++            let tk = self.asr.full(pcm, lang_id, beam, false, None);
++            crate::text::words(&self.asr.pieces, &tk, 0.0)
++        });
++        let mut out = String::new();
++        for (i, w) in ws.iter().enumerate() {
++            if i > 0 {
++                out.push(' ');
++            }
++            out.push_str(&w.w);
++        }
++        Ok(out)
++    }
++
+     /// Streaming chunk of the recognizer (ms).
+     pub fn chunk_ms(&self) -> u32 {
+         (self.asr.chunk * 20) as u32

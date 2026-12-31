@@ -1,0 +1,9 @@
+{
+  "build": "TinyASR 388ffb2 with call counters, Linux, 1 thread, beam 4, file mode",
+  "clips": 73,
+  "calls": {
+    "encoder_runs": 161,
+    "end_of_turn_checks": 125,
+    "beam_searches": 83
+  }
+}

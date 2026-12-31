@@ -1,0 +1,6 @@
+tinyasr/
+models/
+clips/
+bench/target/
+bench/Cargo.lock
+out/
