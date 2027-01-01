@@ -4,6 +4,8 @@
 
 The model did not change. I gave each file its own thread, then skipped work these clips didn't need. 8 minutes of audio went from 52 seconds to 9.
 
+**[Follow-up: one compiler flag vs. an AVX2 math patch](cpu-followup/)**. The flag beat the patch in 7 of 8 rounds. The follow-up includes the separate retest and all 48 runs.
+
 ![Speed at 1 to 8 threads: 9x by default, 17x with 4 threads on one file, 32x with one file per thread, 55x with the pause checks skipped](chart_threads.png)
 
 ## Result

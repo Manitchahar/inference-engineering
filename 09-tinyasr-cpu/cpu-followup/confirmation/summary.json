@@ -1,0 +1,174 @@
+{
+  "rounds": 8,
+  "attempts": 16,
+  "accepted": 16,
+  "all_transcripts_equal_to_published_direct": true,
+  "setups": {
+    "baseline": {
+      "xrt": 57.25195,
+      "wall_s": 8.423805999999999,
+      "clip_p50_s": 0.7426765,
+      "clip_p95_s": 2.0690975,
+      "other_load_pct": 4.15,
+      "runs_xrt": [
+        33.5617,
+        60.1603,
+        60.19,
+        60.6817,
+        54.3436,
+        54.1819,
+        60.5354,
+        54.2262
+      ],
+      "wer": [
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        }
+      ],
+      "paired": {
+        "znver1": {
+          "median_pct": -1.6114192651536519,
+          "wins": 3,
+          "gains_pct": [
+            -38.8207736337453,
+            1.878028087442618,
+            -2.3376336793189068,
+            10.912959161851976,
+            -2.3812089988718976,
+            -3.0230406168506363,
+            10.7976425799839,
+            -0.885204850988397
+          ]
+        }
+      }
+    },
+    "znver1": {
+      "xrt": 55.2636,
+      "wall_s": 8.7048375,
+      "clip_p50_s": 0.7791600000000001,
+      "clip_p95_s": 2.1799195,
+      "other_load_pct": 4.45,
+      "runs_xrt": [
+        54.858,
+        59.0513,
+        61.6307,
+        54.7111,
+        55.6692,
+        55.8709,
+        54.636,
+        54.7105
+      ],
+      "wer": [
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        },
+        {
+          "wer_pct": 7.739,
+          "edits": 89,
+          "ref_words": 1150,
+          "hyp_words": 1138
+        }
+      ],
+      "paired": {
+        "baseline": {
+          "median_pct": 1.643348842450676,
+          "wins": 5,
+          "gains_pct": [
+            63.45417544403291,
+            -1.8434083606631013,
+            2.393586974580497,
+            -9.839210173742652,
+            2.4392936794765063,
+            3.117277171896893,
+            -9.745372129365625,
+            0.8931107103208547
+          ]
+        }
+      }
+    }
+  }
+}

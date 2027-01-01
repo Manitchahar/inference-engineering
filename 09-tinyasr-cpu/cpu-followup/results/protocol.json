@@ -1,0 +1,76 @@
+{
+  "build": {
+    "commit": "388ffb2eb7d3ba39d9c6b39272f2d6a47b1dc454",
+    "original_exe": "ee8eca79811e7b92f227ec7351fc9be281e9f49c8319a467205a3f66f7234f6f",
+    "patch_sha256": "8c72723bac457418536efafc9eba05b09dcca206b07014dcc8c7c0d22bef07b4",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: x86_64-pc-windows-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n",
+    "builds": {
+      "baseline": {
+        "rustflags": "",
+        "math_patch": false,
+        "exe_sha256": "858382f78516d8cb88e2674499266ce0d83e4a564f92cca181461492f8be9ada",
+        "bytes": 1644497
+      },
+      "znver1": {
+        "rustflags": "-C target-cpu=znver1",
+        "math_patch": false,
+        "exe_sha256": "30713e42ee93f931cb07666a32423cbf3e53a9021f41f469caacdf9794a73854",
+        "bytes": 1625206
+      },
+      "math": {
+        "rustflags": "",
+        "math_patch": true,
+        "exe_sha256": "7b9cfdfae7f772f151c5d0d191c798f63ee12beb527b8025811dec3260ec5872",
+        "bytes": 1687643
+      },
+      "both": {
+        "rustflags": "-C target-cpu=znver1",
+        "math_patch": true,
+        "exe_sha256": "c80c393599a2ca4146b09270355a6a36b6e8a2793f1f7ec65833dbc85e347020",
+        "bytes": 1660203
+      }
+    }
+  },
+  "orders": [
+    "ABDC",
+    "BCAD",
+    "CDBA",
+    "DACB",
+    "CDBA",
+    "ABDC",
+    "DACB",
+    "BCAD"
+  ],
+  "letters": {
+    "A": "baseline",
+    "B": "znver1",
+    "C": "math",
+    "D": "both"
+  },
+  "flags": [
+    "--mode",
+    "multi_shared",
+    "--threads",
+    "1",
+    "--workers",
+    "8",
+    "--lpt",
+    "--direct",
+    "--max-utts",
+    "73",
+    "--beam",
+    "4",
+    "--warmup",
+    "1"
+  ],
+  "max_other_load_pct": 15,
+  "manifest_sha256": "bae3880b7c70727bdd86accfc724d306e41455e7b662dbb90253f97897ebc2ee",
+  "model_sha256": "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69",
+  "vad_sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+  "reference_sha256": "50aaac6ad60c0dc3ff8635651153a31cea1d801a9dcbee245dbc27ba6d5ef208",
+  "cpu": "AMD64 Family 23 Model 24 Stepping 1, AuthenticAMD",
+  "dispatch": {
+    "TINYASR_X86": null,
+    "TINYASR_INT_X86": null
+  }
+}

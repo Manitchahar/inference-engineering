@@ -2,7 +2,7 @@
 
 Hands-on labs in LLM and speech inference: serving, caching, quantization, throughput.
 Labs 01 to 08 run on one GPU, a T4 or an L4 on Colab or Kaggle. Lab 09 runs on a laptop CPU. Each lab links its code and raw output.
-Results are one run per setting, except Lab 09, which uses three.
+Labs 01 to 08 report one run per setting. Lab 09 uses three runs for its main comparison and eight rounds for the [CPU tuning follow-up](09-tinyasr-cpu/cpu-followup/).
 
 ## Labs
 

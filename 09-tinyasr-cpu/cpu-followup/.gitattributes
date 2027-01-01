@@ -1,0 +1,5 @@
+# Preserve the original measurements, including their line endings.
+*.json -text whitespace=cr-at-eol
+*.jsonl -text whitespace=cr-at-eol
+# Unified diffs mark blank context lines with one space.
+math.patch -text whitespace=-blank-at-eol

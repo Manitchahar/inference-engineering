@@ -1,0 +1,290 @@
+diff --git a/src/kernels.rs b/src/kernels.rs
+index 3d3684f..b76705f 100644
+--- a/src/kernels.rs
++++ b/src/kernels.rs
+@@ -654,6 +654,22 @@ pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
+     wasm::swoosh_affine4(x, 1.0, 1.0, shift, c);
+ }
+ 
++/// `swoosh` (model.rs) on x86-64 with AVX2: softplus(v - shift) - 0.08 v - c for the whole multiples of 8 values of x,
++/// the same operations in the same order as the scalar form (`softplus`, `exp`, `ln`; no fused multiply-adds): the
++/// same bits. Returns the values left (all of x without AVX2).
++#[cfg(target_arch = "x86_64")]
++pub fn swoosh8(x: &mut [f32], shift: f32, c: f32) -> &mut [f32] {
++    if x86() < X86::Avx2 {
++        return x;
++    }
++    let n = x.len() / 8 * 8;
++    let (head, tail) = x.split_at_mut(n);
++    #[allow(unsafe_code)]
++    // SAFETY: the level was detected on this CPU (`x86`).
++    unsafe { x86::swoosh8(head, shift, c) };
++    tail
++}
++
+ /// `swash` (zapformer.rs) on NEON / WASM SIMD128: 0.25 * softplus(4*v - 1.0) - 0.08*v - 0.07831542.
+ #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn swash4(x: &mut [f32]) {
+@@ -947,8 +963,9 @@ pub fn softmax_inplace(x: &mut [f32]) {
+         wasm::softmax_inplace(x);
+         return;
+     }
++    // x86-64: with the CPU's vector extensions (`vector`: the same operations per value, the same bits)
+     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+-    {
++    vector(#[inline(always)] || {
+         let mut m = [f32::MIN; 8];
+         for c in x.chunks(8) {
+             for (m, v) in m.iter_mut().zip(c) {
+@@ -965,7 +982,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
+         }
+         let inv = 1.0 / s.iter().sum::<f32>();
+         x.iter_mut().for_each(|v| *v *= inv);
+-    }
++    });
+ }
+ 
+ /// Exact GELU in place, vectorized on aarch64 (4 vectors in lockstep): 0.5 x (1 + erf(x / sqrt 2)).
+@@ -5381,6 +5398,73 @@ mod x86 {
+         }
+     }
+ 
++    /// `super::swoosh8`: softplus(v - shift) - 0.08 v - c on 8 lanes, `exp` and `ln` step by step (x.len() a multiple
++    /// of 8). `exp`'s floor (add / take away 1.5 * 2^23, one less if that rounded up) is `vroundps` here: the same i
++    /// over its clamped range (for t = -0 it gives -0 where the scalar form gives +0; f = t - i is then a zero of the
++    /// other sign, and p = 1 + f * (..) = 1 either way), and 2^i its integer through `vcvtps2dq` (exact: i is an
++    /// integer in -126..=126).
++    #[target_feature(enable = "avx2,fma")]
++    #[allow(clippy::approx_constant)] // polynomial coefficients, as in `exp` / `ln`
++    pub unsafe fn swoosh8(x: &mut [f32], shift: f32, c: f32) {
++        assert!(x.len() % 8 == 0);
++        #[inline(always)]
++        unsafe fn one(v: __m256, shift: __m256, c: __m256) -> __m256 {
++            // SAFETY: register-only AVX2.
++            unsafe {
++                let s = |f: f32| _mm256_set1_ps(f);
++                let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
++                let y = _mm256_sub_ps(v, shift);
++                // exp(-|y|)
++                let xn = _mm256_or_ps(y, sign);
++                // clamp(-126, 126) as `f32::clamp`: x < min -> min, then x > max -> max (max_ps / min_ps keep x
++                // when it is the second operand and the compare fails)
++                let t = _mm256_min_ps(s(126.0), _mm256_max_ps(s(-126.0), _mm256_mul_ps(xn, s(core::f32::consts::LOG2_E))));
++                let i = _mm256_floor_ps(t);
++                let f = _mm256_sub_ps(t, i);
++                let mut p = _mm256_add_ps(s(0.009_618_129), _mm256_mul_ps(f, s(0.001_333_355)));
++                p = _mm256_add_ps(s(0.055_504_11), _mm256_mul_ps(f, p));
++                p = _mm256_add_ps(s(0.240_226_5), _mm256_mul_ps(f, p));
++                p = _mm256_add_ps(s(0.693_147_2), _mm256_mul_ps(f, p));
++                p = _mm256_add_ps(s(1.0), _mm256_mul_ps(f, p));
++                let two_i = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(i), _mm256_set1_epi32(127))));
++                let e = _mm256_mul_ps(two_i, p);
++                // ln(1 + e)
++                let xl = _mm256_add_ps(s(1.0), e);
++                let b = _mm256_castps_si256(xl);
++                let ex = _mm256_srai_epi32::<23>(_mm256_sub_epi32(b, _mm256_set1_epi32(0x3f35_04f3)));
++                let m = _mm256_castsi256_ps(_mm256_sub_epi32(b, _mm256_slli_epi32::<23>(ex)));
++                let sl = _mm256_div_ps(_mm256_sub_ps(m, s(1.0)), _mm256_add_ps(m, s(1.0)));
++                let z = _mm256_mul_ps(sl, sl);
++                let mut q = _mm256_add_ps(s(0.222_222_2), _mm256_mul_ps(z, s(0.181_818_2)));
++                q = _mm256_add_ps(s(0.285_714_3), _mm256_mul_ps(z, q));
++                q = _mm256_add_ps(s(0.4), _mm256_mul_ps(z, q));
++                q = _mm256_add_ps(s(0.666_666_7), _mm256_mul_ps(z, q));
++                q = _mm256_add_ps(s(2.0), _mm256_mul_ps(z, q));
++                let lnv = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(ex), s(core::f32::consts::LN_2)), _mm256_mul_ps(sl, q));
++                // y.max(0) + ln(..), then - 0.08 v - c
++                let sp = _mm256_add_ps(_mm256_max_ps(y, _mm256_setzero_ps()), lnv);
++                _mm256_sub_ps(_mm256_sub_ps(sp, _mm256_mul_ps(s(0.08), v)), c)
++            }
++        }
++        // SAFETY: every load / store is within x (whole multiples of 8, asserted).
++        unsafe {
++            let (vs, vc) = (_mm256_set1_ps(shift), _mm256_set1_ps(c));
++            let p = x.as_mut_ptr();
++            let n = x.len();
++            let mut i = 0;
++            while i + 16 <= n {
++                let (a, b) = (_mm256_loadu_ps(p.add(i)), _mm256_loadu_ps(p.add(i + 8)));
++                let (a, b) = (one(a, vs, vc), one(b, vs, vc));
++                _mm256_storeu_ps(p.add(i), a);
++                _mm256_storeu_ps(p.add(i + 8), b);
++                i += 16;
++            }
++            if i < n {
++                _mm256_storeu_ps(p.add(i), one(_mm256_loadu_ps(p.add(i)), vs, vc));
++            }
++        }
++    }
++
+     /// `super::widen8` on AVX2: every 64-byte block (8 outputs x 8 bytes, in pairs) transposed in registers to 8
+     /// vectors of one byte of each output, widened to f32 and scaled (the same product: the same bits).
+     #[target_feature(enable = "avx2,fma")]
+@@ -5653,6 +5737,65 @@ mod tests {
+         }
+     }
+ 
++    /// `swoosh8` gives the bits of the scalar `swoosh` for every non-NaN f32 (2^32 inputs; `--ignored`, release).
++    #[cfg(all(target_arch = "x86_64", feature = "std"))]
++    #[test]
++    #[ignore]
++    fn swoosh8_same_bits_exhaustive() {
++        if x86() < X86::Avx2 {
++            return;
++        }
++        let bad = std::sync::atomic::AtomicU64::new(0);
++        std::thread::scope(|s| {
++            for part in 0..16u64 {
++                let bad = &bad;
++                s.spawn(move || {
++                    let lo = (part << 28) as u32;
++                    let mut buf = vec![0f32; 1 << 16];
++                    for blk in 0..(1u32 << 12) {
++                        let base = lo + (blk << 16);
++                        for (j, v) in buf.iter_mut().enumerate() {
++                            let f = f32::from_bits(base + j as u32);
++                            *v = if f.is_nan() { 0.0 } else { f };
++                        }
++                        for (shift, c) in [(4.0, 0.035), (1.0, 0.313_261_7)] {
++                            let mut y = buf.clone();
++                            let rest = swoosh8(&mut y, shift, c);
++                            assert!(rest.is_empty());
++                            for (a, &v) in y.iter().zip(&buf) {
++                                let want = (v - shift).max(0.0) + ln(1.0 + exp(-(v - shift).abs())) - 0.08 * v - c;
++                                if a.to_bits() != want.to_bits() && !(a.is_nan() && want.is_nan()) {
++                                    if bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
++                                        eprintln!("swoosh8 differs at {v:e} ({:#x}) shift {shift}: {a:e} vs {want:e}", v.to_bits());
++                                    }
++                                }
++                            }
++                        }
++                    }
++                });
++            }
++        });
++        assert_eq!(bad.into_inner(), 0);
++    }
++
++    /// `swoosh8` on a short odd-length slice leaves the tail; the rest matches the scalar form (non-ignored smoke test).
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn swoosh8_matches_scalar() {
++        let mut seed = 5;
++        let x: Vec<f32> = (0..4099).map(|i| if i < 64 { (i as f32 - 32.0) * 3.0 } else { rnd(&mut seed) * 40.0 }).collect();
++        for (shift, c) in [(4.0, 0.035), (1.0, 0.313_261_7)] {
++            let mut y = x.clone();
++            let total = y.len();
++            let n = total - swoosh8(&mut y, shift, c).len();
++            assert!(n == 4096 || (x86() < X86::Avx2 && n == 0));
++            for (a, &v) in y[..n].iter().zip(&x) {
++                let want = (v - shift).max(0.0) + ln(1.0 + exp(-(v - shift).abs())) - 0.08 * v - c;
++                assert_eq!(a.to_bits(), want.to_bits(), "{v}");
++            }
++        }
++    }
++
+     #[cfg(target_arch = "aarch64")]
+     #[test]
+     fn swoosh_neon_matches_scalar() {
+diff --git a/src/model.rs b/src/model.rs
+index e75ef19..e1b258b 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -485,6 +485,9 @@ fn swoosh(x: &mut [f32], shift: f32, c: f32) {
+         crate::kernels::swoosh4(&mut x[..n], shift, c);
+         &mut x[n..]
+     };
++    // x86-64 AVX2: the same operations as below, by hand on 8 lanes (the same bits)
++    #[cfg(target_arch = "x86_64")]
++    let x = crate::kernels::swoosh8(x, shift, c);
+     crate::kernels::map(x, |v| softplus(v - shift) - 0.08 * v - c);
+ }
+ 
+@@ -501,22 +504,26 @@ impl BiasNorm {
+     fn apply(&self, x: &mut [f32]) {
+         let d = self.bias.len();
+         let inv_d = 1.0 / d as f32;
+-        for r in x.chunks_exact_mut(d) {
+-            let ms = crate::kernels::sum_diff_sq(r, &self.bias) * inv_d;
+-            let s = self.scale / ms.sqrt();
+-            r.iter_mut().for_each(|v| *v *= s);
+-        }
++        crate::kernels::vector(#[inline(always)] || {
++            for r in x.chunks_exact_mut(d) {
++                let ms = crate::kernels::sum_diff_sq(r, &self.bias) * inv_d;
++                let s = self.scale / ms.sqrt();
++                r.iter_mut().for_each(|v| *v *= s);
++            }
++        });
+     }
+ }
+ 
+ /// orig + (x - orig) * scale, per channel, into x.
+ fn bypass(orig: &[f32], x: &mut [f32], scale: &[f32]) {
+     let d = scale.len();
+-    for (xr, or) in x.chunks_exact_mut(d).zip(orig.chunks_exact(d)) {
+-        for ((v, o), s) in xr.iter_mut().zip(or).zip(scale) {
+-            *v = o + (*v - o) * s;
++    crate::kernels::vector(#[inline(always)] || {
++        for (xr, or) in x.chunks_exact_mut(d).zip(orig.chunks_exact(d)) {
++            for ((v, o), s) in xr.iter_mut().zip(or).zip(scale) {
++                *v = o + (*v - o) * s;
++            }
+         }
+-    }
++    });
+ }
+ 
+ /// x (t rows) += f(x rows, first row, rows) for blocks of rows, one task each: a module's output added to the residual
+@@ -532,7 +539,7 @@ fn add_rows(x: &mut [f32], t: usize, work: usize, f: impl Fn(&[f32], usize, usiz
+ }
+ 
+ fn add(x: &mut [f32], y: &[f32]) {
+-    x.iter_mut().zip(y).for_each(|(a, b)| *a += b);
++    crate::kernels::vector(#[inline(always)] || x.iter_mut().zip(y).for_each(|(a, b)| *a += b));
+ }
+ 
+ /// Compact relative positional encoding (CompactRelPositionalEncoding) of relative position v.
+@@ -629,15 +636,17 @@ impl AttnWeights {
+             for i in 0..t {
+                 let row = &mut out[i * tk..(i + 1) * tk];
+                 let n0 = t - 1 - i;
+-                for c in 0..pd {
+-                    let pq = y[i * w + 2 * qdim + hh * pd + c];
+-                    row.iter_mut().zip(&pt[c * np + n0..c * np + n0 + tk]).for_each(|(r, v)| *r += pq * v);
+-                }
+-                for (r, &m) in row.iter_mut().zip(masked) {
+-                    if m {
+-                        *r = -1000.0;
++                crate::kernels::vector(#[inline(always)] || {
++                    for c in 0..pd {
++                        let pq = y[i * w + 2 * qdim + hh * pd + c];
++                        row.iter_mut().zip(&pt[c * np + n0..c * np + n0 + tk]).for_each(|(r, v)| *r += pq * v);
+                     }
+-                }
++                    for (r, &m) in row.iter_mut().zip(masked) {
++                        if m {
++                            *r = -1000.0;
++                        }
++                    }
++                });
+                 crate::kernels::softmax_inplace(row);
+             }
+             [qh, pt].into_iter().for_each(give);
+@@ -827,7 +836,7 @@ impl Conv {
+         add_rows(x, t, t * d * (half + k + d), |_, r0, rows| {
+             let mut yo = zeros(rows * d);
+             let mut b = vec![0.0; d];
+-            for i in r0..r0 + rows {
++            crate::kernels::vector(#[inline(always)] || for i in r0..r0 + rows {
+                 let a = &mut yo[(i - r0) * d..(i - r0 + 1) * d];
+                 taps(a, &self.causal_b, (0..half).map(|u| (&self.causal_w[u * d..(u + 1) * d], &pad[(i + u) * d..(i + u + 1) * d])));
+                 // chunkwise part: centred kernel inside this chunk, zero outside, edge-scaled
+@@ -858,7 +867,7 @@ impl Conv {
+                         }
+                     }
+                 }
+-            }
++            });
+             swoosh_r(&mut yo);
+             let y = self.out.apply(&yo, rows);
+             give(yo);
