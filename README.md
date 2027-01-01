@@ -16,7 +16,7 @@ Results are one run per setting, except Lab 09, which uses three.
 | 06 | [KV cache sizing (Qwen3-4B-AWQ, T4)](06-kv-cache-behavior/) | Predicted ~45,000 tokens of KV cache, got 34,656; identical prompts hit the prefix cache, so preemption never triggered |
 | 07 | [Prompt order and the prefix cache (Qwen2.5-7B, L4)](07-prompt-order/) | Moving the timestamp and ticket ID below 50 shared rules raised the cache hit rate from 0 to 96.3%, and throughput from 1.18 to 3.02 req/s with concurrency capped at 8 |
 | 08 | [Load sweep on an L4 (Qwen2.5-7B)](08-l4-load-sweep/) | 29 tok/s for one request at a time, 668 tok/s at 5.69 req/s; the token gap grew from 34 to 56 ms |
-| 09 | [TinyASR on a laptop CPU (Ryzen 5 3550H)](09-tinyasr-cpu/) | 73 short clips went from 16x to 52x real time: one encoder run per clip instead of 161 in total, then one thread per file. Word errors 7.9% to 7.7% |
+| 09 | [TinyASR on a laptop CPU (Ryzen 5 3550H)](09-tinyasr-cpu/) | 73 short clips went from 9x to 55x real time: one thread per file, then one encoder run per clip instead of 161 in total. Word errors 7.9% to 7.7% |
 
 ## Method
 

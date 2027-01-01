@@ -1,0 +1,868 @@
+diff --git a/src/file.rs b/src/file.rs
+index d761668..9d5cdb2 100644
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -24,6 +24,504 @@ const LONG: usize = 75;
+ /// Maximum left context frames a subsequent piece may request (4 s).
+ const MAX_CTX: usize = (4 * SR / FR) as usize;
+ 
++#[cfg(feature = "std")]
++mod lookahead {
++    use alloc::vec::Vec;
++    use std::collections::{HashMap, HashSet};
++    use std::sync::Mutex;
++
++    use crate::model::Token;
++    use crate::session::{CAP, FR, SR};
++
++    use super::LONG;
++
++    /// Maximum look-ahead VAD horizon in 40 ms frames (~120 s).
++    pub(super) const LOOKAHEAD_FRAMES: usize = 3000;
++    /// Maximum cached speculative results kept at once.
++    pub(super) const MAX_CACHE_ENTRIES: usize = 64;
++    /// Pause duration (in 40 ms frames, 0.60 s) treated as a high-confidence sentence end.
++    const STRONG_PAUSE: usize = 15;
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++    pub(super) enum LaKind {
++        /// Compressed `[start..end)` truncated to `map.len() * FR` (no `TAIL`), EOU head + search if `p > 0.5`.
++        Eou,
++        /// Compressed `[start..end)` with `TAIL`, full encode + search.
++        Full,
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++    pub(super) struct LaKey {
++        pub(super) start: usize,
++        pub(super) end: usize,
++        pub(super) kind: LaKind,
++    }
++
++    pub(super) enum LaVal {
++        Eou {
++            p: Option<f32>,
++            tokens: Option<Vec<Token>>,
++            map: Option<Vec<i64>>,
++            encoded: bool,
++        },
++        Full {
++            tokens: Vec<Token>,
++            map: Vec<i64>,
++            encoded: bool,
++        },
++    }
++
++    impl LaVal {
++        #[inline]
++        pub(super) fn encoded(&self) -> bool {
++            match self {
++                LaVal::Eou { encoded, .. } | LaVal::Full { encoded, .. } => *encoded,
++            }
++        }
++    }
++
++    #[derive(Clone)]
++    pub(super) struct PiecePlan {
++        pub(super) eou_bs: Vec<(usize, usize)>, // (b, pause_len)
++        pub(super) fallback_end: Option<usize>,
++        pub(super) fallback_is_long_or_eof: bool,
++    }
++
++    /// Scans VAD flags from `open0` identically to `Transcription::next_here` to find EOU candidates
++    /// and the fallback terminal boundary.
++    pub(super) fn scan_piece(
++        vf: &[bool],
++        base_frame: usize,
++        n: usize,
++        audio_eof: bool,
++        has_head: bool,
++        open0: usize,
++        eou_tried_to: usize,
++    ) -> Option<PiecePlan> {
++        let tail_pad = (SR / FR) as usize;
++        let vf_end = base_frame + vf.len();
++        if open0 >= vf_end || open0 >= n {
++            return None;
++        }
++        let vf_at = |f: usize| -> bool {
++            f.checked_sub(base_frame).and_then(|i| vf.get(i).copied()).unwrap_or(false)
++        };
++        let first = (open0..vf_end.min(n)).find(|&f| vf_at(f))?;
++        let cap_end = first + (CAP / FR) as usize;
++        let limit = n.min(cap_end).min(vf_end);
++        let (mut b, mut quiet) = (first, 0usize);
++        let mut eou_bs = Vec::new();
++        let mut blocked = false;
++        while b < limit && quiet < LONG {
++            quiet = if vf_at(b) { 0 } else { quiet + 1 };
++            b += 1;
++            if quiet == 6 && has_head {
++                if !audio_eof && b + 6 + tail_pad > n {
++                    blocked = true;
++                    break;
++                }
++                let check_end = (b + 6).min(n);
++                if check_end > vf_end {
++                    blocked = true;
++                    break;
++                }
++                if b > eou_tried_to && (b..check_end).all(|f| !vf_at(f)) {
++                    // Measure total silence length of this pause (starting at b - 6) up to LONG.
++                    let mut plen = 6usize;
++                    let mut k = b;
++                    while k < vf_end.min(n) && plen < LONG && !vf_at(k) {
++                        plen += 1;
++                        k += 1;
++                    }
++                    eou_bs.push((b, plen));
++                }
++            }
++        }
++        // If we stopped solely because vf_end < n.min(cap_end), we don't know the fallback end.
++        if b == vf_end && b < n.min(cap_end) && quiet < LONG {
++            blocked = true;
++        }
++        let end = quiet >= LONG;
++        let fallback_end = if !blocked && (audio_eof || ((end || b >= cap_end) && b + tail_pad <= n)) {
++            Some(b)
++        } else {
++            None
++        };
++        let fallback_is_long_or_eof = end || (audio_eof && b >= n);
++        if eou_bs.is_empty() && fallback_end.is_none() {
++            return None;
++        }
++        Some(PiecePlan { eou_bs, fallback_end, fallback_is_long_or_eof })
++    }
++
++    /// Predicts the most likely next `open0` after `plan` (for speculative cross-sentence chaining).
++    fn predicted_next_open0(plan: &PiecePlan, open0: usize, n: usize) -> Option<usize> {
++        if let Some(&(b, _)) = plan.eou_bs.iter().find(|&&(_, plen)| plen >= STRONG_PAUSE).or_else(|| plan.eou_bs.first()) {
++            let next = (b + 6).min(n).max(open0 + 1);
++            return (next < n).then_some(next);
++        }
++        if plan.fallback_is_long_or_eof {
++            let fb = plan.fallback_end?;
++            let next = fb.max(open0 + 1);
++            return (next < n).then_some(next);
++        }
++        None
++    }
++
++    /// Checks whether the current piece already has all required jobs cached.
++    pub(super) fn current_piece_cached(
++        cache: &HashMap<LaKey, LaVal>,
++        vf: &[bool],
++        base_frame: usize,
++        n: usize,
++        audio_eof: bool,
++        has_head: bool,
++        open0: usize,
++        eou_tried_to: usize,
++    ) -> bool {
++        let Some(plan) = scan_piece(vf, base_frame, n, audio_eof, has_head, open0, eou_tried_to) else {
++            return true;
++        };
++        for &(b, _) in &plan.eou_bs {
++            let key = LaKey { start: open0, end: b, kind: LaKind::Eou };
++            match cache.get(&key) {
++                Some(LaVal::Eou { p, .. }) => {
++                    if p.is_some_and(|v| v > 0.5) {
++                        return true;
++                    }
++                }
++                _ => return false,
++            }
++        }
++        if let Some(fb) = plan.fallback_end {
++            let key = LaKey { start: open0, end: fb, kind: LaKind::Full };
++            return cache.contains_key(&key);
++        }
++        true
++    }
++
++    /// Counts how many predicted pieces are available from `open0` (up to `max_pieces`).
++    pub(super) fn count_available_pieces(
++        vf: &[bool],
++        base_frame: usize,
++        n: usize,
++        audio_eof: bool,
++        has_head: bool,
++        open0: usize,
++        eou_tried_to: usize,
++        max_pieces: usize,
++    ) -> usize {
++        let mut count = 0usize;
++        let mut cur = open0;
++        let mut tried = eou_tried_to;
++        while count < max_pieces {
++            let Some(plan) = scan_piece(vf, base_frame, n, audio_eof, has_head, cur, tried) else {
++                break;
++            };
++            count += 1;
++            let Some(next) = predicted_next_open0(&plan, cur, n) else {
++                break;
++            };
++            cur = next;
++            tried = 0;
++        }
++        count
++    }
++
++    pub(super) struct WavePlanner<'a> {
++        vf: &'a [bool],
++        base_frame: usize,
++        n: usize,
++        audio_eof: bool,
++        has_head: bool,
++        root_open0: usize,
++        root_tried: usize,
++        target_pieces: usize,
++        max_dispatch: usize,
++        existing_cache: &'a HashMap<LaKey, LaVal>,
++        plans: HashMap<usize, Option<PiecePlan>>,
++        pub(super) results: HashMap<LaKey, LaVal>,
++        in_flight: HashSet<LaKey>,
++        dispatched: usize,
++    }
++
++    impl<'a> WavePlanner<'a> {
++        #[allow(clippy::too_many_arguments)]
++        pub(super) fn new(
++            vf: &'a [bool],
++            base_frame: usize,
++            n: usize,
++            audio_eof: bool,
++            has_head: bool,
++            root_open0: usize,
++            root_tried: usize,
++            target_pieces: usize,
++            max_dispatch: usize,
++            existing_cache: &'a HashMap<LaKey, LaVal>,
++        ) -> Self {
++            Self {
++                vf,
++                base_frame,
++                n,
++                audio_eof,
++                has_head,
++                root_open0,
++                root_tried,
++                target_pieces,
++                max_dispatch,
++                existing_cache,
++                plans: HashMap::new(),
++                results: HashMap::new(),
++                in_flight: HashSet::new(),
++                dispatched: 0,
++            }
++        }
++
++        fn get_plan(&mut self, open0: usize) -> Option<PiecePlan> {
++            let tried = if open0 == self.root_open0 { self.root_tried } else { 0 };
++            let (vf, base_frame, n, audio_eof, has_head) = (self.vf, self.base_frame, self.n, self.audio_eof, self.has_head);
++            self.plans
++                .entry(open0)
++                .or_insert_with(|| scan_piece(vf, base_frame, n, audio_eof, has_head, open0, tried))
++                .clone()
++        }
++
++        fn lookup(&self, key: &LaKey) -> Option<&LaVal> {
++            self.results.get(key).or_else(|| self.existing_cache.get(key))
++        }
++
++        fn is_done(&self, key: &LaKey) -> bool {
++            self.results.contains_key(key) || self.existing_cache.contains_key(key)
++        }
++
++        fn dispatch(&mut self, key: LaKey) -> Option<LaKey> {
++            self.in_flight.insert(key);
++            self.dispatched += 1;
++            Some(key)
++        }
++
++        /// Picks the highest-value next job dynamically based on all results completed so far.
++        pub(super) fn pop_job(&mut self) -> Option<LaKey> {
++            if self.dispatched >= self.max_dispatch {
++                return None;
++            }
++
++            // 1. Walk the TRUE confirmed chain from root_open0.
++            let mut cur = self.root_open0;
++            let mut confirmed = 0usize;
++            let mut frontier: Option<(usize, PiecePlan, Option<usize>)> = None; // (open0, plan, in_flight_eou_idx)
++
++            while confirmed < self.target_pieces {
++                let Some(plan) = self.get_plan(cur) else {
++                    break;
++                };
++                let mut piece_done = false;
++                let mut blocked_idx: Option<usize> = None;
++                let mut next_cur: Option<usize> = None;
++
++                for (idx, &(b, _)) in plan.eou_bs.iter().enumerate() {
++                    let key = LaKey { start: cur, end: b, kind: LaKind::Eou };
++                    if let Some(LaVal::Eou { p, .. }) = self.lookup(&key) {
++                        if p.is_some_and(|v| v > 0.5) {
++                            piece_done = true;
++                            let nxt = (b + 6).min(self.n).max(cur + 1);
++                            if nxt < self.n {
++                                next_cur = Some(nxt);
++                            }
++                            break;
++                        }
++                        // p <= 0.5: continue to next candidate in this piece
++                    } else if !self.in_flight.contains(&key) {
++                        // Priority 1: 100% certain confirmed frontier job!
++                        return self.dispatch(key);
++                    } else {
++                        blocked_idx = Some(idx);
++                        break;
++                    }
++                }
++
++                if piece_done {
++                    confirmed += 1;
++                    match next_cur {
++                        Some(nxt) => {
++                            cur = nxt;
++                            continue;
++                        }
++                        None => break,
++                    }
++                }
++
++                if let Some(idx) = blocked_idx {
++                    frontier = Some((cur, plan, Some(idx)));
++                    break;
++                }
++
++                // All EOU candidates returned p <= 0.5 (or none existed): check fallback_end.
++                if let Some(fb) = plan.fallback_end {
++                    let key = LaKey { start: cur, end: fb, kind: LaKind::Full };
++                    if self.is_done(&key) {
++                        confirmed += 1;
++                        if plan.fallback_is_long_or_eof {
++                            let nxt = fb.max(cur + 1);
++                            if nxt < self.n {
++                                cur = nxt;
++                                continue;
++                            }
++                        }
++                        break;
++                    } else if !self.in_flight.contains(&key) {
++                        // Priority 1: 100% certain confirmed fallback!
++                        return self.dispatch(key);
++                    } else {
++                        frontier = Some((cur, plan, None));
++                        break;
++                    }
++                } else {
++                    break;
++                }
++            }
++
++            if confirmed >= self.target_pieces {
++                return None;
++            }
++
++            let (lead_open0, lead_plan, lead_eou_idx) = frontier?;
++
++            // 2. If the confirmed frontier is waiting on a short pause (< STRONG_PAUSE),
++            //    speculate the next candidate within the same piece first (high chance of p <= 0.5).
++            if let Some(idx) = lead_eou_idx {
++                let (_, plen) = lead_plan.eou_bs[idx];
++                if plen < STRONG_PAUSE {
++                    if let Some(key) = self.next_within_piece(lead_open0, &lead_plan, idx + 1) {
++                        return self.dispatch(key);
++                    }
++                }
++            }
++
++            // 3. Priority 2: Speculate across future sentences along the predicted chain.
++            let mut spec_cur = if let Some(idx) = lead_eou_idx {
++                // Pick the first pause >= STRONG_PAUSE at or after idx, else idx itself.
++                let pred_b = lead_plan.eou_bs[idx..]
++                    .iter()
++                    .find(|&&(_, plen)| plen >= STRONG_PAUSE)
++                    .map(|&(b, _)| b)
++                    .unwrap_or(lead_plan.eou_bs[idx].0);
++                let nxt = (pred_b + 6).min(self.n).max(lead_open0 + 1);
++                (nxt < self.n).then_some(nxt)
++            } else if lead_plan.fallback_is_long_or_eof {
++                lead_plan.fallback_end.map(|fb| fb.max(lead_open0 + 1)).filter(|&nxt| nxt < self.n)
++            } else {
++                None
++            };
++
++            let mut depth = confirmed + 1;
++            while depth < self.target_pieces {
++                let Some(s_open0) = spec_cur else {
++                    break;
++                };
++                let Some(s_plan) = self.get_plan(s_open0) else {
++                    break;
++                };
++                let mut advanced_next: Option<usize> = None;
++                let mut decided = false;
++
++                for &(b, _) in &s_plan.eou_bs {
++                    let key = LaKey { start: s_open0, end: b, kind: LaKind::Eou };
++                    if let Some(LaVal::Eou { p, .. }) = self.lookup(&key) {
++                        if p.is_some_and(|v| v > 0.5) {
++                            let nxt = (b + 6).min(self.n).max(s_open0 + 1);
++                            advanced_next = (nxt < self.n).then_some(nxt);
++                            decided = true;
++                            break;
++                        }
++                    } else if !self.in_flight.contains(&key) {
++                        return self.dispatch(key);
++                    } else {
++                        // In-flight: predict past it to keep other threads busy on subsequent sentences.
++                        advanced_next = predicted_next_open0(&s_plan, s_open0, self.n);
++                        decided = true;
++                        break;
++                    }
++                }
++
++                if !decided {
++                    if let Some(fb) = s_plan.fallback_end {
++                        let key = LaKey { start: s_open0, end: fb, kind: LaKind::Full };
++                        if self.is_done(&key) || self.in_flight.contains(&key) {
++                            if s_plan.fallback_is_long_or_eof {
++                                let nxt = fb.max(s_open0 + 1);
++                                advanced_next = (nxt < self.n).then_some(nxt);
++                            }
++                        } else {
++                            return self.dispatch(key);
++                        }
++                    }
++                }
++
++                spec_cur = advanced_next;
++                depth += 1;
++            }
++
++            // 4. Priority 3: Fallback within-piece speculation for the leading frontier if idle threads remain.
++            if let Some(idx) = lead_eou_idx {
++                if let Some(key) = self.next_within_piece(lead_open0, &lead_plan, idx + 1) {
++                    return self.dispatch(key);
++                }
++            }
++
++            None
++        }
++
++        fn next_within_piece(&self, open0: usize, plan: &PiecePlan, from_idx: usize) -> Option<LaKey> {
++            for &(b, _) in plan.eou_bs.iter().skip(from_idx) {
++                let key = LaKey { start: open0, end: b, kind: LaKind::Eou };
++                if !self.is_done(&key) && !self.in_flight.contains(&key) {
++                    return Some(key);
++                }
++            }
++            if let Some(fb) = plan.fallback_end {
++                let key = LaKey { start: open0, end: fb, kind: LaKind::Full };
++                if !self.is_done(&key) && !self.in_flight.contains(&key) {
++                    return Some(key);
++                }
++            }
++            None
++        }
++
++        pub(super) fn finish_job(&mut self, key: LaKey, val: LaVal) {
++            self.in_flight.remove(&key);
++            self.results.insert(key, val);
++        }
++    }
++
++    pub(super) fn run_wave(
++        planner: &Mutex<WavePlanner<'_>>,
++        threads: usize,
++        exec_job: &(dyn Fn(LaKey) -> LaVal + Sync),
++    ) {
++        crate::par::run(threads, &|_| {
++            loop {
++                let job = {
++                    let mut p = planner.lock().unwrap_or_else(|e| e.into_inner());
++                    p.pop_job()
++                };
++                let Some(key) = job else {
++                    break;
++                };
++                let val = exec_job(key);
++                let mut p = planner.lock().unwrap_or_else(|e| e.into_inner());
++                p.finish_job(key, val);
++            }
++        });
++    }
++}
++
++enum PreResult {
++    Encoded(Vec<i64>, (Vec<f32>, usize)),
++    #[cfg(feature = "std")]
++    Decoded(Vec<i64>, Vec<Token>),
++}
++
+ /// Recognition of a recording fed in chunks; pull decoded pieces with [`Self::next`] (or `Iterator`).
+ pub struct Transcription<'m> {
+     m: &'m Models,
+@@ -46,6 +544,10 @@ pub struct Transcription<'m> {
+     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
+     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
+     eof: bool,
++    enc_used: usize,
++    enc_wasted: usize,
++    #[cfg(feature = "std")]
++    la_cache: std::collections::HashMap<lookahead::LaKey, lookahead::LaVal>,
+ }
+ 
+ impl<'m> Transcription<'m> {
+@@ -62,14 +564,50 @@ impl<'m> Transcription<'m> {
+             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
+             ctx_graph: None, eof: false,
++            enc_used: 0, enc_wasted: 0,
++            #[cfg(feature = "std")]
++            la_cache: std::collections::HashMap::new(),
+         })
+     }
+ 
++    /// Returns `(encoder_passes_used, encoder_passes_wasted)` observed so far in this transcription.
++    pub fn encoder_stats(&self) -> (usize, usize) {
++        #[cfg(feature = "std")]
++        let unconsumed = self.la_cache.values().filter(|v| v.encoded()).count();
++        #[cfg(not(feature = "std"))]
++        let unconsumed = 0usize;
++        (self.enc_used, self.enc_wasted + unconsumed)
++    }
++
++    #[cfg(feature = "std")]
++    fn clear_la_cache(&mut self) {
++        for (_, v) in self.la_cache.drain() {
++            if v.encoded() {
++                self.enc_wasted += 1;
++            }
++        }
++    }
++
++    #[cfg(feature = "std")]
++    fn evict_la_cache_before(&mut self, min_start: usize) {
++        let mut wasted = 0usize;
++        self.la_cache.retain(|k, v| {
++            let keep = k.start >= min_start;
++            if !keep && v.encoded() {
++                wasted += 1;
++            }
++            keep
++        });
++        self.enc_wasted += wasted;
++    }
++
+     /// Bias beam search toward rare / OOV words automatically extracted from prioritized raw text sources
+     /// `(text, weight)` (e.g. chat title = 2.0, video caption = 1.3, chat description/bio = 1.0).
+     /// Common words that the model already knows as a single BPE token are filtered out automatically.
+     /// Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear biasing.
+     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
++        #[cfg(feature = "std")]
++        self.clear_la_cache();
+         if sources.is_empty() || sources.iter().all(|(s, w)| s.trim().is_empty() || *w <= 0.0) {
+             self.ctx_graph = None;
+             return;
+@@ -79,6 +617,8 @@ impl<'m> Transcription<'m> {
+ 
+     /// Bias beam search toward explicit hotword phrases. Pass empty `phrases` to clear biasing.
+     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
++        #[cfg(feature = "std")]
++        self.clear_la_cache();
+         if phrases.is_empty() {
+             self.ctx_graph = None;
+             return;
+@@ -144,6 +684,8 @@ impl<'m> Transcription<'m> {
+                 self.base_frame += drop_f;
+             }
+         }
++        #[cfg(feature = "std")]
++        self.evict_la_cache_before(self.open0.saturating_sub(self.ctx));
+     }
+ 
+     /// The speech flags (per 40 ms frame, from p > vad_on until p <= vad_off, as live) up to global frame `to`:
+@@ -211,6 +753,127 @@ impl<'m> Transcription<'m> {
+         }
+         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
+     }
++
++    #[cfg(feature = "std")]
++    fn maybe_fill_lookahead(&mut self, n: usize, share: bool) {
++        let threads = crate::par::threads();
++        if threads < 2 || !share || self.ctx != 0 {
++            return;
++        }
++        // Fast path: if the current piece is already fully resolved in cache, skip VAD lookahead and wave launch.
++        if !self.la_cache.is_empty()
++            && lookahead::current_piece_cached(
++                &self.la_cache,
++                &self.vf,
++                self.base_frame,
++                n,
++                self.audio_eof,
++                share,
++                self.open0,
++                self.eou_tried_to,
++            )
++        {
++            return;
++        }
++        // Only run VAD lookahead if there is meaningful buffered audio ahead of `open0`.
++        let avail_ahead = n.saturating_sub(self.open0);
++        if avail_ahead < 50 {
++            return;
++        }
++        let horizon = (self.open0 + lookahead::LOOKAHEAD_FRAMES).min(n);
++        self.heard_to(horizon);
++
++        // Require at least 2 predicted pieces buffered so coarse 1-thread jobs beat stock multi-thread.
++        let target_pieces = (threads * 2).min(12);
++        let avail_pieces = lookahead::count_available_pieces(
++            &self.vf,
++            self.base_frame,
++            n,
++            self.audio_eof,
++            share,
++            self.open0,
++            self.eou_tried_to,
++            target_pieces,
++        );
++        if avail_pieces < 2 {
++            return;
++        }
++
++        let target = avail_pieces.min(target_pieces);
++        let max_dispatch = target * 2 + threads;
++        let planner = std::sync::Mutex::new(lookahead::WavePlanner::new(
++            &self.vf,
++            self.base_frame,
++            n,
++            self.audio_eof,
++            share,
++            self.open0,
++            self.eou_tried_to,
++            target,
++            max_dispatch,
++            &self.la_cache,
++        ));
++
++        let m = self.m;
++        let audio = &self.audio;
++        let vf = &self.vf;
++        let base_frame = self.base_frame;
++        let lang = self.lang;
++        let beam = self.beam;
++        let cg = self.ctx_graph.as_ref();
++
++        lookahead::run_wave(&planner, threads, &|key| {
++            let s = key.start.saturating_sub(base_frame) * FR as usize;
++            let e = (key.end.saturating_sub(base_frame) * FR as usize).min(audio.len());
++            let a_slice = &audio[s.min(e)..e];
++            let vs = key.start.saturating_sub(base_frame);
++            let ve = key.end.saturating_sub(base_frame).min(vf.len());
++            let v_slice = &vf[vs.min(ve)..ve];
++            match key.kind {
++                lookahead::LaKind::Eou => {
++                    let (mut x, map) = compress(a_slice, v_slice, key.start as i64);
++                    x.truncate(map.len() * FR as usize);
++                    let enc_opt = m.asr.encode_audio(&x, lang);
++                    let encoded = enc_opt.is_some();
++                    let p = enc_opt.as_ref().and_then(|(enc, te)| m.asr.head_on(enc, *te, lang).1);
++                    let (tokens, out_map) = if p.is_some_and(|v| v > 0.5) {
++                        if let Some((enc, te)) = enc_opt {
++                            let tk = m.asr.search(&enc, te, lang, beam, false, cg);
++                            (Some(tk), Some(map))
++                        } else {
++                            (None, None)
++                        }
++                    } else {
++                        (None, None)
++                    };
++                    lookahead::LaVal::Eou { p, tokens, map: out_map, encoded }
++                }
++                lookahead::LaKind::Full => {
++                    let (x, map) = compress(a_slice, v_slice, key.start as i64);
++                    let enc_opt = m.asr.encode_audio(&x, lang);
++                    let encoded = enc_opt.is_some();
++                    let tokens = match enc_opt {
++                        Some((enc, te)) => m.asr.search(&enc, te, lang, beam, false, cg),
++                        None => Vec::new(),
++                    };
++                    lookahead::LaVal::Full { tokens, map, encoded }
++                }
++            }
++        });
++
++        let new_results = planner.into_inner().unwrap_or_else(|e| e.into_inner()).results;
++        for (k, v) in new_results {
++            if self.la_cache.len() < lookahead::MAX_CACHE_ENTRIES {
++                if let Some(old) = self.la_cache.insert(k, v) {
++                    if old.encoded() {
++                        self.enc_wasted += 1;
++                    }
++                }
++            } else if v.encoded() {
++                self.enc_wasted += 1;
++            }
++        }
++    }
+ }
+ 
+ impl Iterator for Transcription<'_> {
+@@ -283,8 +946,10 @@ impl Transcription<'_> {
+             let cap_end = first + (CAP / FR) as usize;
+             // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
+             self.heard_to(cap_end + 6 + tail_pad);
++            #[cfg(feature = "std")]
++            self.maybe_fill_lookahead(n, share);
+             let (mut b, mut quiet, mut eou) = (first, 0, false);
+-            let mut pre = None; // the frame map and encoder output the head read
++            let mut pre: Option<PreResult> = None; // the frame map and encoder/decoded output the head read
+             let mut heard = None; // and where its audio stops (s)
+             while b < n && b < cap_end && quiet < LONG {
+                 quiet = if self.vf_at(b) { 0 } else { quiet + 1 };
+@@ -298,19 +963,64 @@ impl Transcription<'_> {
+                     if b > self.eou_tried_to && self.vf_slice(b, (b + 6).min(n)).iter().all(|v| !v) {
+                         self.eou_tried_to = b;
+                         let p = if share && self.ctx == 0 {
+-                            // the turn as a decoding hears it (long silences cut), up to this point of the pause
+-                            let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
+-                            x.truncate(map.len() * FR as usize);
+-                            let e = self.m.asr.encode_audio(&x, self.lang);
+-                            let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
+-                            if p.is_some_and(|p| p > 0.5) {
+-                                pre = e.map(|e| (map, e));
+-                                heard = Some((b as i64 * FR) as f64 / SR as f64);
++                            #[cfg(feature = "std")]
++                            let cached = self.la_cache.remove(&lookahead::LaKey {
++                                start: self.open0,
++                                end: b,
++                                kind: lookahead::LaKind::Eou,
++                            });
++                            #[cfg(not(feature = "std"))]
++                            let cached: Option<()> = None;
++                            #[cfg(feature = "std")]
++                            if let Some(lookahead::LaVal::Eou { p, tokens, map, encoded }) = cached {
++                                if encoded {
++                                    self.enc_used += 1;
++                                }
++                                if p.is_some_and(|p| p > 0.5) {
++                                    pre = tokens.zip(map).map(|(tk, mp)| PreResult::Decoded(mp, tk));
++                                    heard = Some((b as i64 * FR) as f64 / SR as f64);
++                                }
++                                p
++                            } else {
++                                // the turn as a decoding hears it (long silences cut), up to this point of the pause
++                                let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
++                                x.truncate(map.len() * FR as usize);
++                                let e = self.m.asr.encode_audio(&x, self.lang);
++                                if e.is_some() {
++                                    self.enc_used += 1;
++                                }
++                                let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
++                                if p.is_some_and(|p| p > 0.5) {
++                                    pre = e.map(|e| PreResult::Encoded(map, e));
++                                    heard = Some((b as i64 * FR) as f64 / SR as f64);
++                                }
++                                p
++                            }
++                            #[cfg(not(feature = "std"))]
++                            {
++                                let _ = cached;
++                                // the turn as a decoding hears it (long silences cut), up to this point of the pause
++                                let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
++                                x.truncate(map.len() * FR as usize);
++                                let e = self.m.asr.encode_audio(&x, self.lang);
++                                if e.is_some() {
++                                    self.enc_used += 1;
++                                }
++                                let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
++                                if p.is_some_and(|p| p > 0.5) {
++                                    pre = e.map(|e| PreResult::Encoded(map, e));
++                                    heard = Some((b as i64 * FR) as f64 / SR as f64);
++                                }
++                                p
+                             }
+-                            p
+                         } else {
+                             let from = self.open0.max(b.saturating_sub(750));
+-                            self.m.eou(self.audio_slice(from, b), self.lang)
++                            let sl_len = self.audio_slice(from, b).len();
++                            let p = self.m.eou(self.audio_slice(from, b), self.lang);
++                            if crate::fbank::Fbank::num_frames(sl_len) >= 16 {
++                                self.enc_used += 1;
++                            }
++                            p
+                         };
+                         if p.is_some_and(|p| p > 0.5) {
+                             b = (b + 6).min(n);
+@@ -333,10 +1043,50 @@ impl Transcription<'_> {
+             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+             let cg = self.ctx_graph.as_ref();
+             let (tk, map) = match pre {
+-                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
++                Some(PreResult::Encoded(map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
++                #[cfg(feature = "std")]
++                Some(PreResult::Decoded(map, tk)) => (tk, map),
+                 None => {
+-                    let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+-                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
++                    #[cfg(feature = "std")]
++                    let cached = self.la_cache.remove(&lookahead::LaKey {
++                        start: a,
++                        end: b,
++                        kind: lookahead::LaKind::Full,
++                    });
++                    #[cfg(not(feature = "std"))]
++                    let cached: Option<()> = None;
++                    #[cfg(feature = "std")]
++                    if let Some(lookahead::LaVal::Full { tokens, map, encoded }) = cached {
++                        if encoded {
++                            self.enc_used += 1;
++                        }
++                        (tokens, map)
++                    } else {
++                        let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
++                        let e = self.m.asr.encode_audio(&x, self.lang);
++                        if e.is_some() {
++                            self.enc_used += 1;
++                        }
++                        let tk = match e {
++                            Some((enc, te)) => self.m.asr.search(&enc, te, self.lang, self.beam, false, cg),
++                            None => Vec::new(),
++                        };
++                        (tk, map)
++                    }
++                    #[cfg(not(feature = "std"))]
++                    {
++                        let _ = cached;
++                        let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
++                        let e = self.m.asr.encode_audio(&x, self.lang);
++                        if e.is_some() {
++                            self.enc_used += 1;
++                        }
++                        let tk = match e {
++                            Some((enc, te)) => self.m.asr.search(&enc, te, self.lang, self.beam, false, cg),
++                            None => Vec::new(),
++                        };
++                        (tk, map)
++                    }
+                 }
+             };
+             let tk: Vec<Token> = if map.is_empty() {
+@@ -365,6 +1115,9 @@ impl Transcription<'_> {
+                     let from = self.open0.max(b.saturating_sub(750));
+                     let mut turn = self.audio_slice(from, b).to_vec();
+                     turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
++                    if crate::fbank::Fbank::num_frames(turn.len()) >= 16 {
++                        self.enc_used += 1;
++                    }
+                     if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
+                         w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
+                     }

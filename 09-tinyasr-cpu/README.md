@@ -1,14 +1,29 @@
-# TinyASR on a laptop CPU: 16x to 52x real time
+# TinyASR on a laptop CPU: 9x to 55x real time
 
-[TinyASR](https://github.com/dkaraush/tinyasr) is a small speech recognizer in Rust. I gave it 73 short clips that were already cut. Its file mode ran the encoder 161 times.
+[TinyASR](https://github.com/dkaraush/tinyasr) is a small speech recognizer in Rust. I ran it on a 2019 laptop with 73 short clips that were already cut, and looked for what the CPU was waiting for.
 
-The model did not change. I skipped the work these clips didn't need, then gave each file its own thread.
+The model did not change. I gave each file its own thread, then skipped work these clips didn't need. 8 minutes of audio went from 52 seconds to 9.
 
-![16x to 31x to 52x real time](chart.png)
+![Speed at 1 to 8 threads: 9x by default, 17x with 4 threads on one file, 32x with one file per thread, 55x with the pause checks skipped](chart_threads.png)
 
 ## Result
 
-Ryzen 5 3550H (4 cores, 8 threads), Windows 11. 73 LibriSpeech clips, 481 seconds of audio, beam 4. Median of 3 runs, with the order reversed every other round. All four setups use the same binary.
+Ryzen 5 3550H (4 cores, 8 threads), Windows 11. 73 LibriSpeech clips, 481 seconds of audio, beam 4. Median of 3 runs in random order. All setups use the same binary.
+
+| Step | Speed | Range | Word errors |
+|---|---|---|---|
+| 1. Default: 1 thread | 9.3x | 8.9 to 9.3 | 91 of 1,150 (7.9%) |
+| 2. 4 threads on one file | 17.2x | 17.0 to 18.2 | 91 of 1,150 (7.9%) |
+| 3. 8 files at once, 1 thread each | 32.0x | 30.0 to 33.4 | 91 of 1,150 (7.9%) |
+| 4. Step 3 with the pause checks skipped | 55.1x | 55.1 to 55.2 | 89 of 1,150 (7.7%) |
+
+With one file, going past 4 threads gave almost nothing: the best was 17.9x at 5 threads. A run counted only if other programs used at most 15% of the CPU. That rule looks at load, never at speed, and every attempt is in [attempts.jsonl](results/laptop_1_to_8_threads/attempts.jsonl).
+
+### Each change alone
+
+An earlier test on the same laptop, in normal use, so a little slower:
+
+![16x to 31x to 52x real time](chart.png)
 
 | Setup | Speed | Range | Word errors |
 |---|---|---|---|
@@ -16,8 +31,6 @@ Ryzen 5 3550H (4 cores, 8 threads), Windows 11. 73 LibriSpeech clips, 481 second
 | File mode, 8 files at once, 1 thread each | 29.8x | 29.1 to 30.7 | 91 of 1,150 (7.9%) |
 | Checks skipped, 1 file at a time, 4 threads | 30.9x | 28.4 to 34.7 | 89 of 1,150 (7.7%) |
 | Checks skipped, 8 files at once, 1 thread each | 52.4x | 50.2 to 56.6 | 89 of 1,150 (7.7%) |
-
-I chose 4 threads for one file because `tinyasr.h` says to use the cores of the fastest cluster. On another clip, more than 4 threads gave no clear gain ([data](results/laptop_threads_vs_files/summary.json)).
 
 ## Why
 
@@ -29,9 +42,12 @@ I chose 4 threads for one file because `tinyasr.h` says to use the cores of the 
 
 - **This is for clips that are already cut.** Long recordings need the checks to find sentence ends. I did not test the patch on them.
 - **The text changes.** 43 of 73 clips differ between the two modes, mostly in punctuation. With 73 clips, two fewer errors means "no worse", not "better".
-- **More files at once means a longer wait for each file.** 52x is total speed.
+- **More files at once means a longer wait for each file.** 55x is total speed.
 - Three runs per setup, English only, one model. Model loading is not timed.
-- The laptop was in normal use. In the thread test, other programs used 8 to 64% of the CPU (median 19%).
+
+## What didn't work
+
+I also tried guessing the next pieces of a recording and encoding them early on other threads. The text stayed identical, but on a Kaggle CPU it ran up to 17% slower: on a 9-minute recording, 67 of 183 encoder runs were thrown away. [Numbers](results/look_ahead/results.md) and [patch](results/look_ahead/lookahead.patch).
 
 ## All 45 setups
 
@@ -56,14 +72,18 @@ cargo build --release --features direct-api --manifest-path bench/Cargo.toml
 python run.py out 3 8
 ```
 
-The last number is how many files run at once. `python run.py --report results/laptop_73_clips` rebuilds the table above from the saved runs.
+The last number is how many files run at once. `python run.py --report results/laptop_73_clips` rebuilds the second table from the saved runs.
+
+For the 1 to 8 thread chart (Windows only), run `python threads.py out_threads`. `python threads.py results/laptop_1_to_8_threads` recomputes its medians.
 
 ## Files
 
 - `skip_checks.patch`: the change to TinyASR (Apache-2.0, same as the original)
 - `bench/`: the Rust harness I used. It has extra modes from other experiments.
 - `results/laptop_73_clips/`: every run, with the text of each clip
-- `results/laptop_threads_vs_files/`: 1 to 8 threads on one file, and 1 to 8 files at once
+- `results/laptop_1_to_8_threads/`: every run behind the first chart
+- `results/laptop_threads_vs_files/`: an earlier thread test on one 65-second clip
+- `results/look_ahead/`: the experiment that was slower
 - `results/kaggle_cpu/`: the Kaggle run
 
 Audio and reference text come from [LibriSpeech](https://www.openslr.org/12) (CC BY 4.0).
